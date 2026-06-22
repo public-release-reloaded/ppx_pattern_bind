@@ -24,7 +24,7 @@ let rec swap_constrained_alias_with_constrained_var_if_needed (pattern : pattern
 ;;
 
 let variables_of =
-  object
+  object (self)
     inherit [(pattern * string loc) list] Ast_traverse.fold as super
 
     method! pattern p acc =
@@ -38,7 +38,17 @@ let variables_of =
            | Some (p, var) -> (p, var) :: acc)
         | _ -> acc
       in
-      super#pattern p acc
+      (* For labeled tuple encodings, only recurse into the actual value patterns.
+         Skipping inner traversal prevents label Ppat_var nodes and the Ppat_var
+         "closed_" flag from being mistaken for user-bound variables. *)
+      match p.ppat_desc with
+      | Ppat_extension ({ txt; loc = ext_loc }, payload)
+        when String.equal txt Astlib__Encoding_504.Ext_name.ppat_labeled_tuple ->
+        let pats, _flag =
+          Astlib__Encoding_504.To_502.decode_ppat_labeled_tuple ~loc:ext_loc payload
+        in
+        List.fold_right pats ~init:acc ~f:(fun (_, pat) acc -> self#pattern pat acc)
+      | _ -> super#pattern p acc
   end
 ;;
 
@@ -99,12 +109,30 @@ let extract_var_or_alias_pattern (pattern : pattern) ~f =
 
 let replace_variable ~f x =
   let replacer =
-    object
+    object (self)
       inherit Ast_traverse.map as super
 
       method! pattern p =
         let p = extract_var_or_alias_pattern p ~f in
-        let p = super#pattern p in
+        (* For labeled tuple encodings, avoid traversing the payload directly:
+           the encoding uses Ppat_var for label names and the closed/open flag,
+           and super#pattern would corrupt them by treating them as user variables.
+           Instead, decode, recurse only on value patterns, and re-encode. *)
+        let p =
+          match p.ppat_desc with
+          | Ppat_extension ({ txt; loc = ext_loc }, payload)
+            when String.equal txt Astlib__Encoding_504.Ext_name.ppat_labeled_tuple ->
+            let pats, flag =
+              Astlib__Encoding_504.To_502.decode_ppat_labeled_tuple ~loc:ext_loc payload
+            in
+            let pats = List.map ~f:(fun (label, pat) -> label, self#pattern pat) pats in
+            let loc = { p.ppat_loc with loc_ghost = true } in
+            { p with
+              ppat_desc =
+                Astlib__Encoding_504.To_502.encode_ppat_labeled_tuple ~loc pats flag
+            }
+          | _ -> super#pattern p
+        in
         let loc = { p.ppat_loc with loc_ghost = true } in
         match p.ppat_desc with
         | Ppat_var v ->
